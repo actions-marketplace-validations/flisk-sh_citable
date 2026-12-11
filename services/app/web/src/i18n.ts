@@ -7,6 +7,12 @@ import { SITE } from "./site";
 export const LANGS = ["en", "ko"] as const;
 export type Lang = (typeof LANGS)[number];
 
+/** Each language's name in its own script, and the short label the header pill shows for it. */
+export const LANG_NAMES: Record<Lang, { native: string; short: string }> = {
+	en: { native: "English", short: "EN" },
+	ko: { native: "한국어", short: "한국어" },
+};
+
 const isLang = (s: string | undefined): s is Lang =>
 	!!s && (LANGS as readonly string[]).includes(s);
 
@@ -51,8 +57,6 @@ export function pickLang(input: {
 export interface Copy {
 	htmlLang: string;
 	ogLocale: string;
-	switchTo: string;
-	switchLabel: string;
 	tagline: string;
 	description: string;
 	faq: { q: string; a: string }[];
@@ -100,6 +104,11 @@ export interface Copy {
 	mcpKicker: string;
 	mcpTitle: string;
 	mcpSub: string;
+	/** The link to the Claude directory listing, the first way to add it. */
+	mcpConnect: string;
+	mcpPrompts: string[];
+	/** The line under the `claude mcp add` command, before the Claude and ChatGPT links. */
+	mcpAdd: string;
 	// report
 	couldNotCheck: (host: string) => string;
 	couldNotCheckDescription: (host: string) => string;
@@ -128,9 +137,18 @@ export interface Copy {
 	details: string;
 	ctaTitle: string;
 	ctaText: string;
+	/** A passing report gets its own card: keep it, and re-check it. */
+	winTitle: string;
+	winText: string;
+	winAdd: string;
+	winBadge: string;
 	askChatGpt: string;
 	askClaude: string;
+	proText: string;
+	proLink: string;
 	handedText: string;
+	/** `link` is HTML; `address` is already escaped. */
+	checkAgainInClaude: (link: string, address: string) => string;
 	passing: string;
 	notes: string;
 	shareTitle: string;
@@ -160,8 +178,6 @@ export interface Copy {
 const en: Copy = {
 	htmlLang: "en",
 	ogLocale: "en_US",
-	switchTo: "ko",
-	switchLabel: "한국어",
 	tagline: SITE.tagline,
 	description: SITE.description,
 	faq: [...SITE.faq],
@@ -170,7 +186,7 @@ const en: Copy = {
 	addressLabel: "Site address",
 	check: "Check",
 	footerNote:
-		"reads pages the way an AI crawler does: no JavaScript, no model, nothing stored.",
+		"reads pages the way an AI crawler does: no JavaScript, no model, no page saved.",
 	footerOpen: "Open source",
 	footerBuilt: "built and run with",
 	footerAbout: "About the checker",
@@ -181,7 +197,7 @@ const en: Copy = {
 	h1After: " your site?",
 	lede: (host) =>
 		`Put <b>${host}/</b> in front of any address. Citable reads your page like AI crawlers do and tells you what keeps it out of their answers, with the fix.`,
-	note: "<b>●</b> Free score in seconds · No signup · Nothing stored",
+	note: "<b>●</b> Free score in seconds · No signup · No page saved",
 	tryLabel: "Try",
 	enginesLabel: "Checked crawler by crawler for",
 	sample: {
@@ -270,8 +286,14 @@ const en: Copy = {
 	],
 	mcpKicker: "In your AI",
 	mcpTitle: "Ask your assistant directly.",
-	mcpSub:
-		'Citable is also an MCP server. Add it once, then ask "can AI cite example.com?"',
+	mcpSub: "Citable is also an MCP server. Add it once, then ask, for example:",
+	mcpConnect: "Add Citable (AI Search Checker) to Claude",
+	mcpPrompts: [
+		"Does ChatGPT see my website example.com?",
+		"Check the AI visibility of example.com/pricing",
+		"I changed robots.txt on example.com, check it again",
+	],
+	mcpAdd: "Or add a custom connector with that address in",
 	couldNotCheck: (host) => `${host}: could not check`,
 	couldNotCheckDescription: (host) =>
 		`Citable could not read ${host}, so it cannot say whether ChatGPT, Claude, Perplexity and Google AI can cite it.`,
@@ -300,9 +322,19 @@ const en: Copy = {
 	ctaTitle: "Fix it with your AI",
 	ctaText:
 		"Citable never calls a model. Hand the list to yours, with the exact fixes.",
+	winTitle: "Nothing to fix — keep it that way",
+	winText:
+		"AI crawlers can read this page today. What breaks it is a change nobody re-checks: a new robots.txt, a redesign, a move to another host. Check it again after the next change.",
+	winAdd: "Add Citable to Claude",
+	winBadge:
+		"Or run it weekly in CI with flisk-sh/citable@v1 (urls: example.com), and put the badge in your README.",
 	askChatGpt: "Ask ChatGPT",
 	askClaude: "Ask Claude",
+	proText: "Need to check many sites, with a report for clients?",
+	proLink: "Get Citable Pro",
 	handedText: "The text it hands over",
+	checkAgainInClaude: (link, address) =>
+		`After your changes are live, you can check again from Claude: add ${link}, then ask "Check ${address} again".`,
 	passing: "Passing",
 	notes: "Notes",
 	shareTitle: "Share this score",
@@ -329,8 +361,9 @@ const en: Copy = {
 	aboutH1: "How the checker works",
 	aboutBody: (base) => [
 		`For each check, Citable fetches at most four addresses from the site: the page, <code>/robots.txt</code>, <code>/llms.txt</code> and the sitemap. It identifies itself as <code>CitableBot/1.0 (+${base}/about)</code>, sends only GET requests, follows at most five redirects, reads at most 2 MB, and only reaches public addresses on ports 80 and 443.`,
-		`A report is kept in memory for an hour so a shared link does not fetch the site again, then forgotten. Nothing is stored on disk; there is no database and no account.`,
+		`A report is kept in memory for an hour so a shared link does not fetch the site again, then forgotten. Nothing is stored on disk; there is no database and no account. For checks made from an AI assistant, anonymous counts are kept (whether it worked, a score range, which steps are open), never the address.`,
 		`Robots rules are read as RFC 9309 says: the group that names a crawler, else the <code>*</code> group, and the longest matching rule. Citable does not pretend to be another crawler, so a firewall that blocks some user agents may treat the real ones differently.`,
+		`The site counts pageviews and which links and buttons are clicked, with cookieless analytics (Flisk Analytics): no cookies, no fingerprinting, nothing that identifies a visitor — a random session id lives in the tab's memory and goes with it. A report's address is part of the page path, so the count does include which sites were looked up, but never who looked.`,
 	],
 	aboutQuestions: "Questions",
 };
@@ -338,8 +371,6 @@ const en: Copy = {
 const ko: Copy = {
 	htmlLang: "ko",
 	ogLocale: "ko_KR",
-	switchTo: "en",
-	switchLabel: "English",
 	tagline: "AI 답변이 내 사이트를 인용할 수 있을까요?",
 	description:
 		"ChatGPT, Claude, Perplexity, Google AI Overviews가 어떤 페이지든 크롤링하고 읽고 인용할 수 있는지 크롤러별로 확인하고 해결 방법까지 알려 드립니다. 무료, 가입 불필요.",
@@ -361,8 +392,12 @@ const ko: Copy = {
 			a: "네: /api/check?url=example.com 은 JSON으로 답하고, /badge/example.com.svg 는 README용 배지이며, /mcp 는 읽기 전용 도구 check_site 하나를 가진 MCP 서버입니다. 모두 키가 필요 없습니다.",
 		},
 		{
+			q: "Claude에서는 어떻게 사용하나요?",
+			a: 'Claude 커넥터 디렉터리(claude.ai/directory/connectors/ai-search-checker)에서 Citable (AI Search Checker)을 추가한 뒤 "ChatGPT가 내 웹사이트 example.com을 볼 수 있어?"라고 물어보세요.',
+		},
+		{
 			q: "무엇이 저장되나요?",
-			a: "디스크에는 아무것도 저장하지 않습니다. 공유 링크가 사이트를 다시 가져오지 않도록 리포트를 한 시간 동안 메모리에만 두었다가 잊어버립니다.",
+			a: "디스크에는 아무것도 저장하지 않습니다. 공유 링크가 사이트를 다시 가져오지 않도록 리포트를 한 시간 동안 메모리에만 두었다가 잊어버립니다. AI 어시스턴트에서 실행한 검사는 익명 통계(성공 여부, 점수 구간, 남은 단계)만 남기며 주소는 남기지 않습니다.",
 		},
 	],
 	navHow: "작동 방식",
@@ -370,7 +405,7 @@ const ko: Copy = {
 	addressLabel: "사이트 주소",
 	check: "검사",
 	footerNote:
-		"AI 크롤러처럼 페이지를 읽습니다: JavaScript 없이, 모델 없이, 아무것도 저장하지 않고.",
+		"AI 크롤러처럼 페이지를 읽습니다: JavaScript 없이, 모델 없이, 페이지를 저장하지 않고.",
 	footerOpen: "오픈 소스",
 	footerBuilt: "제작 및 운영:",
 	footerAbout: "검사기 소개",
@@ -381,7 +416,7 @@ const ko: Copy = {
 	h1After: "할 수 있을까요?",
 	lede: (host) =>
 		`어떤 주소든 앞에 <b>${host}/</b>를 붙이세요. Citable이 AI 크롤러처럼 페이지를 읽고, 답변에서 빠지는 이유와 해결 방법을 알려 드립니다.`,
-	note: "<b>●</b> 몇 초 만에 무료 점수 · 가입 불필요 · 저장 없음",
+	note: "<b>●</b> 몇 초 만에 무료 점수 · 가입 불필요 · 페이지 저장 없음",
 	tryLabel: "예시",
 	enginesLabel: "크롤러별로 확인하는 대상:",
 	sample: {
@@ -470,8 +505,14 @@ const ko: Copy = {
 	],
 	mcpKicker: "내 AI에서",
 	mcpTitle: "어시스턴트에게 바로 물어보세요.",
-	mcpSub:
-		'Citable은 MCP 서버이기도 합니다. 한 번 추가한 뒤 "AI가 example.com을 인용할 수 있어?"라고 물어보세요.',
+	mcpSub: "Citable은 MCP 서버이기도 합니다. 한 번 추가한 뒤 이렇게 물어보세요:",
+	mcpConnect: "Claude에 Citable (AI Search Checker) 추가하기",
+	mcpPrompts: [
+		"ChatGPT가 내 웹사이트 example.com을 볼 수 있어?",
+		"example.com/pricing의 AI 가시성을 검사해 줘",
+		"example.com의 robots.txt를 바꿨어, 다시 검사해 줘",
+	],
+	mcpAdd: "또는 위 주소를 사용해 커넥터를 추가하세요:",
 	couldNotCheck: (host) => `${host}: 검사할 수 없음`,
 	couldNotCheckDescription: (host) =>
 		`Citable이 ${host}을(를) 읽지 못해 ChatGPT, Claude, Perplexity, Google AI가 인용할 수 있는지 알 수 없습니다.`,
@@ -500,9 +541,19 @@ const ko: Copy = {
 	ctaTitle: "내 AI로 고치기",
 	ctaText:
 		"Citable은 모델을 호출하지 않습니다. 정확한 수정 방법이 담긴 목록을 내 AI에게 넘기세요.",
+	winTitle: "고칠 것이 없습니다 — 이 상태를 유지하세요",
+	winText:
+		"지금은 AI 크롤러가 이 페이지를 읽을 수 있습니다. 이것을 깨뜨리는 것은 아무도 다시 확인하지 않는 변경입니다: 새 robots.txt, 리디자인, 호스팅 이동. 다음 변경 후에 다시 확인하세요.",
+	winAdd: "Claude에 Citable 추가",
+	winBadge:
+		"또는 CI에서 주간으로 실행하세요: - uses: flisk-sh/citable@v1 (urls: example.com) — 그리고 README에 배지를 넣으세요.",
 	askChatGpt: "ChatGPT에 물어보기",
 	askClaude: "Claude에 물어보기",
+	proText: "여러 사이트를 검사하고 고객용 보고서가 필요하신가요?",
+	proLink: "Citable Pro 문의하기",
 	handedText: "전달되는 텍스트",
+	checkAgainInClaude: (link, address) =>
+		`변경 사항을 배포한 뒤 Claude에서 다시 검사할 수 있습니다: ${link}를 추가하고 "${address} 다시 검사해 줘"라고 물어보세요.`,
 	passing: "통과",
 	notes: "참고",
 	shareTitle: "점수 공유하기",
@@ -529,8 +580,9 @@ const ko: Copy = {
 	aboutH1: "검사기는 이렇게 작동합니다",
 	aboutBody: (base) => [
 		`검사 한 번마다 Citable은 사이트에서 최대 네 개의 주소를 가져옵니다: 해당 페이지, <code>/robots.txt</code>, <code>/llms.txt</code>, 사이트맵. <code>CitableBot/1.0 (+${base}/about)</code> 으로 자신을 밝히고, GET 요청만 보내며, 리다이렉트는 최대 다섯 번 따라가고, 최대 2MB까지 읽고, 80번과 443번 포트의 공개 주소에만 접근합니다.`,
-		`리포트는 공유 링크가 사이트를 다시 가져오지 않도록 한 시간 동안 메모리에 보관했다가 잊어버립니다. 디스크에는 아무것도 저장하지 않으며 데이터베이스도 계정도 없습니다.`,
+		`리포트는 공유 링크가 사이트를 다시 가져오지 않도록 한 시간 동안 메모리에 보관했다가 잊어버립니다. 디스크에는 아무것도 저장하지 않으며 데이터베이스도 계정도 없습니다. AI 어시스턴트에서 실행한 검사는 익명 통계(성공 여부, 점수 구간, 남은 단계)만 남기며 주소는 남기지 않습니다.`,
 		`robots 규칙은 RFC 9309에 따라 읽습니다: 크롤러를 지정한 그룹, 없으면 <code>*</code> 그룹, 그리고 가장 길게 일치하는 규칙. Citable은 다른 크롤러인 척하지 않으므로, 일부 user agent를 막는 방화벽은 실제 크롤러를 다르게 취급할 수 있습니다.`,
+		`사이트는 쿠키 없는 통계(Flisk Analytics)로 페이지 조회 수와 어떤 링크·버튼이 클릭되는지를 셉니다. 쿠키도, 지문도, 방문자를 식별하는 것도 없습니다. 무작위 세션 ID는 탭의 메모리에만 있다가 탭과 함께 사라집니다. 리포트 주소는 페이지 경로의 일부이므로 어떤 사이트를 확인했는지는 남지만, 누가 확인했는지는 남지 않습니다.`,
 	],
 	aboutQuestions: "자주 묻는 질문",
 };

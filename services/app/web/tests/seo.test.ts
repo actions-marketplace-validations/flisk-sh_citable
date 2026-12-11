@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { createApp } from "../src/app";
 import { ASSETS } from "../src/assets.generated";
+import { CHECK_SITE_TOOL } from "../src/mcp";
 import { ICONS } from "../src/seo";
+import { serverCard } from "../src/server-card";
 import { SITE } from "../src/site";
 import { VIDEO } from "../src/video.generated";
 import { fakeFetcher, goodSite } from "./fixtures";
@@ -76,6 +78,13 @@ describe.each(["/", "/about", "/acme.example"])("the head of %s", (path) => {
 });
 
 describe("files for crawlers", () => {
+	it("allows robots.txt to be cached for one day", async () => {
+		const robots = await app.request("/robots.txt");
+		expect(robots.status).toBe(200);
+		expect(robots.headers.get("cache-control")).toBe("public, max-age=86400");
+		expect(robots.headers.get("content-type")).toContain("text/plain");
+	});
+
 	it("serves robots.txt, the sitemap, the manifest and the icons instead of checking them as sites", async () => {
 		expect(await page("/robots.txt")).toContain(
 			"Sitemap: https://citable.test/sitemap.xml",
@@ -109,7 +118,7 @@ describe("files for crawlers", () => {
 	it("serves the how-it-works clip from the home page, with byte ranges for Safari", async () => {
 		const home = await page("/");
 		expect(home).toContain('<video src="/demo.mp4"');
-		expect(home).toContain("autoplay muted loop playsinline controls");
+		expect(home).toContain('muted loop playsinline controls preload="none"');
 		const full = await app.request("/demo.mp4");
 		expect(full.headers.get("content-type")).toBe("video/mp4");
 		expect(full.headers.get("accept-ranges")).toBe("bytes");
@@ -133,9 +142,10 @@ describe("MCP Server Card", () => {
 	const paths = [
 		"/.well-known/mcp-server-card.json",
 		"/.well-known/mcp/server-card.json",
+		"/mcp/server-card",
 	];
 	const app = createApp({ publicUrl: "https://citable.test/" });
-	it("serves the card at both paths with identical bodies", async () => {
+	it("serves the card at every path with identical bodies", async () => {
 		const bodies: string[] = [];
 		for (const path of paths) {
 			const res = await app.request(path);
@@ -147,10 +157,10 @@ describe("MCP Server Card", () => {
 			expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
 			bodies.push(await res.text());
 		}
-		expect(bodies[0]).toBe(bodies[1]);
+		for (const body of bodies) expect(body).toBe(bodies[0]);
 		const card = JSON.parse(bodies[0]);
 		expect(card.$schema).toBe(
-			"https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+			"https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
 		);
 		expect(card.name).toBe("si.flisk/citable");
 		expect(card.remotes[0]).toEqual({
@@ -178,5 +188,38 @@ describe("MCP Server Card", () => {
 		const card = await (await app.request(paths[0])).json();
 		expect(card.title).toBe(info.title);
 		expect(card.version).toBe(info.version);
+	});
+});
+
+describe("the Claude directory listing", () => {
+	it.each(["/", "/ko", "/llms.txt"])("is linked from %s", async (path) => {
+		expect(await page(path)).toContain(SITE.connector);
+	});
+});
+
+describe("search words", () => {
+	it("are in the tool description and the server card", async () => {
+		for (const word of ["AI visibility", "AI SEO", "llms.txt", "sitemap"])
+			expect(CHECK_SITE_TOOL.description).toContain(word);
+		expect(serverCard().description).toStartWith("AI visibility check");
+		expect(serverCard().description.length).toBeLessThanOrEqual(100);
+	});
+});
+
+describe("server.json for the MCP Registry", () => {
+	it("says what the server card says", async () => {
+		const registry = await Bun.file(
+			new URL("../../../../server.json", import.meta.url),
+		).json();
+		const card = serverCard();
+		for (const key of [
+			"name",
+			"title",
+			"description",
+			"version",
+			"websiteUrl",
+			"remotes",
+		] as const)
+			expect(registry[key]).toEqual(card[key]);
 	});
 });

@@ -4,6 +4,7 @@ import { ASSETS } from "./assets.generated";
 import { checkSite, type Report } from "./checks";
 import {
 	clientIp,
+	isAnthropicOutbound,
 	type ProxyMode,
 	RateLimiter,
 	rateKey,
@@ -12,11 +13,14 @@ import {
 	TtlCache,
 } from "./guard";
 import { LANGS, type Lang, pickLang } from "./i18n";
-import { handleMcp } from "./mcp";
+import { openSteps } from "./journey";
+import { handleMcp, isModern, versionError } from "./mcp";
+import { type CheckOutcome, type McpMetrics, methodOf } from "./metrics";
 import { type Fetcher, normalizeTarget, safeFetch } from "./net";
 import { rangeResponse } from "./range";
 import { ICONS, robotsTxt, securityTxt, sitemapXml, webManifest } from "./seo";
 import { SERVER_CARD_PATHS, serverCardJson } from "./server-card";
+import { SITE } from "./site";
 import { aboutPage, badge, EXAMPLES, homePage, reportPage } from "./ui";
 
 export interface AppOptions {
@@ -34,6 +38,8 @@ export interface AppOptions {
 	video?: Record<string, { type: string; base64: string }>;
 	/** Paths served by something in front of this app (the Worker's static assets): never read as a site to check. */
 	staticFiles?: string[];
+	/** Where each /mcp request is counted (the Worker's Analytics Engine); without it nothing is recorded. */
+	mcpMetrics?: McpMetrics;
 }
 
 const RESERVED_NAMES = [
@@ -67,6 +73,34 @@ const STATIC_FILE_EXTENSIONS = new Set([
 	"ico",
 ]);
 
+/** Addresses of the visitor's own machine, which a server on the internet cannot read. */
+const LOCAL_ADDRESS =
+	/^(?:https?:\/\/)?(?:localhost|127(?:\.\d+){3}|0\.0\.0\.0|\[::1?\]|[a-z0-9.-]+\.(?:localhost|local|test))(?=[:/?#]|$)/i;
+
+/** A check_site call is a few hundred bytes. */
+const MAX_MCP_BODY = 32_000;
+
+const cacheableReport = (result: Report) =>
+	!result.error && !result.unread?.length;
+
+/** Why a report has no scored page, as one of a few fixed words. */
+function resultOf(report: Report): CheckOutcome["result"] {
+	if (report.error) {
+		if (/does not resolve/.test(report.error)) return "no-such-site";
+		if (/private address|not a public host/.test(report.error))
+			return "not-public";
+		if (/no (complete )?answer within/.test(report.error)) return "timeout";
+		return "unreachable";
+	}
+	if (report.page) return "ok";
+	if (report.partial === 401) return "password";
+	if (report.partial === 403 || report.partial === 429) return "refused";
+	return "not-200";
+}
+
+const scoreBand = (score: number) =>
+	score >= 80 ? "80-100" : score >= 50 ? "50-79" : "0-49";
+
 export function createApp(options: AppOptions = {}) {
 	const fetcher = options.fetcher ?? safeFetch;
 	const video = options.video ?? {};
@@ -77,12 +111,21 @@ export function createApp(options: AppOptions = {}) {
 	]);
 	const proxy = options.proxy ?? "none";
 	const cache = new TtlCache<Report>(60 * 60 * 1000, 2000);
+	const sharedCache = () =>
+		(globalThis as { caches?: { default?: Cache } }).caches?.default;
 	const inFlight = new Map<string, Promise<Report | undefined>>();
 	const checkLimit = new RateLimiter(
 		options.checksPerHour ?? 30,
 		60 * 60 * 1000,
 	);
 	const mcpLimit = new RateLimiter(120, 60 * 1000);
+	// claude.ai connector calls arrive from a few Anthropic addresses shared by unrelated accounts, so /mcp counts all of
+	// them together under one larger allowance instead of letting them spend each other's per-address one.
+	const connectorMcpLimit = new RateLimiter(10 * 120, 60 * 1000);
+	const connectorCheckLimit = new RateLimiter(
+		20 * (options.checksPerHour ?? 30),
+		60 * 60 * 1000,
+	);
 	const slots = new Slots(options.maxChecks ?? 8);
 	/** The date sitemap.xml gives as lastmod: when this server started. */
 	const startedOn = new Date().toISOString().slice(0, 10);
@@ -108,47 +151,91 @@ export function createApp(options: AppOptions = {}) {
 	const rootOf = (c: Parameters<typeof siteOf>[0]) =>
 		new URL(siteOf(c)).pathname.replace(/\/$/, "");
 
-	const ipOf = (c: { req: { raw: Request }; env: unknown }) => {
+	const addressOf = (c: { req: { raw: Request }; env: unknown }) => {
 		const env = c.env as
 			| { requestIP?: (r: Request) => { address: string } | null }
 			| undefined;
-		return rateKey(
-			clientIp(c.req.raw.headers, env?.requestIP?.(c.req.raw)?.address, proxy),
+		return clientIp(
+			c.req.raw.headers,
+			env?.requestIP?.(c.req.raw)?.address,
+			proxy,
 		);
 	};
+	const ipOf = (c: Parameters<typeof addressOf>[0]) => rateKey(addressOf(c));
 
 	/** A report from the cache, or a new check when the client may run one. */
 	async function report(
 		target: URL,
 		ip: string,
 		fresh: boolean,
+		limiter = checkLimit,
 	): Promise<Report | { error: string; status: number }> {
 		const key = target.href;
+		const shared = sharedCache();
 		if (!fresh) {
 			const cached = cache.get(key);
 			if (cached) return cached;
+			if (shared) {
+				try {
+					const hit = await shared.match(key);
+					if (hit) {
+						const parsed = (await hit.json()) as Report;
+						// An entry written before reports carried `page` cannot be shown: read the site again.
+						if (parsed.page || parsed.partial) {
+							cache.set(key, parsed);
+							return parsed;
+						}
+					}
+				} catch {
+					// Ignore Cache API errors and fall through to a fresh check.
+				}
+			}
 		}
 		const pending = inFlight.get(key);
 		if (pending) {
 			const shared = await pending;
 			if (shared) return shared;
 		}
-		const wait = checkLimit.hit(ip);
-		if (wait > 0)
+		const wait = limiter.hit(ip);
+		if (wait > 0) {
+			const later = `Try again in ${Math.ceil(wait / 60)} minutes.`;
 			return {
-				error: `Too many checks from your address. Try again in ${Math.ceil(wait / 60)} minutes.`,
+				error:
+					limiter === connectorCheckLimit
+						? `Citable has reached its limit for new checks. ${later}${fresh ? " Without fresh: true, a report up to an hour old is returned if there is one." : ""}`
+						: `Too many checks from your address. ${later}`,
 				status: 429,
 			};
+		}
 		const running = slots.run(() => checkSite(target, fetcher));
 		inFlight.set(key, running);
 		try {
 			const result = await running;
 			if (!result)
 				return {
-					error: "Citable is busy checking other sites. Try again in a minute.",
+					error:
+						"Citable is busy checking other sites right now. Retry this same check in about 10 seconds.",
 					status: 503,
 				};
-			cache.set(key, result);
+			// A site or file that could not be read (timeout, DNS, refused) is not cached, so the next try checks it again.
+			if (cacheableReport(result)) {
+				cache.set(key, result);
+				if (shared) {
+					try {
+						await shared.put(
+							key,
+							new Response(JSON.stringify(result), {
+								headers: {
+									"content-type": "application/json",
+									"cache-control": "public, max-age=3600",
+								},
+							}),
+						);
+					} catch {
+						// Ignore Cache API errors.
+					}
+				}
+			}
 			return result;
 		} finally {
 			inFlight.delete(key);
@@ -248,7 +335,9 @@ export function createApp(options: AppOptions = {}) {
 		);
 	});
 	app.get("/robots.txt", (c) =>
-		c.text(robotsTxt(siteOf(c).replace(/\/$/, ""))),
+		c.text(robotsTxt(siteOf(c).replace(/\/$/, "")), 200, {
+			"cache-control": "public, max-age=86400",
+		}),
 	);
 	app.get("/sitemap.xml", (c) =>
 		c.body(
@@ -305,7 +394,7 @@ export function createApp(options: AppOptions = {}) {
 	app.get("/llms.txt", (c) => {
 		const base = siteOf(c).replace(/\/$/, "");
 		return c.text(
-			`# Citable\n\n> Checks whether AI answer engines (ChatGPT, Claude, Perplexity, Google AI Overviews) can crawl, read and cite a web page, and how to fix what keeps them out. No signup, no model, nothing stored.\n\n- [Check a site](${base}/example.com): put the address after the domain\n- [JSON API](${base}/api/check?url=example.com): the same report as JSON\n- [MCP server](${base}/mcp): Streamable HTTP, one read-only tool, check_site\n- [About the checker](${base}/about): what it fetches and how\n- [Source](https://github.com/flisk-sh/citable)\n`,
+			`# Citable\n\n> Checks whether AI answer engines (ChatGPT, Claude, Perplexity, Google AI Overviews) can crawl, read and cite a web page, and how to fix what keeps them out. No signup, no model, no page or address saved.\n\n- [Check a site](${base}/example.com): put the address after the domain\n- [JSON API](${base}/api/check?url=example.com): the same report as JSON\n- [MCP server](${base}/mcp): Streamable HTTP, one read-only tool, check_site\n- [Add it to Claude](${SITE.connector}): Citable (AI Search Checker) in the Claude connectors directory\n- [About the checker](${base}/about): what it fetches and how\n- [Source](https://github.com/flisk-sh/citable)\n`,
 		);
 	});
 
@@ -321,15 +410,29 @@ export function createApp(options: AppOptions = {}) {
 	app.get("/api/check", async (c) => {
 		const target = normalizeTarget(c.req.query("url") ?? "");
 		if (!target)
-			return c.json({ error: "Give ?url=, for example ?url=example.com" }, 400);
-		const result = await report(target, ipOf(c), c.req.query("fresh") === "1");
+			return c.json(
+				{ error: "Give ?url=, for example ?url=example.com" },
+				400,
+				{
+					"cache-control": "no-store",
+				},
+			);
+		const fresh = c.req.query("fresh") === "1";
+		const result = await report(target, ipOf(c), fresh);
 		if ("status" in result && !("checks" in result))
-			return c.json({ error: result.error }, result.status as 429 | 503);
+			return c.json({ error: result.error }, result.status as 429 | 503, {
+				"cache-control": "no-store",
+			});
 		if (typeof result.error === "string" && result.error.startsWith("refused:"))
 			return c.json({ error: result.error }, 400, {
 				"access-control-allow-origin": "*",
+				"cache-control": "no-store",
 			});
-		return c.json(result, 200, { "access-control-allow-origin": "*" });
+		return c.json(result, 200, {
+			"access-control-allow-origin": "*",
+			"cache-control":
+				fresh || result.error ? "no-store" : "public, max-age=300",
+		});
 	});
 
 	app.get("/badge/:file", async (c) => {
@@ -354,8 +457,21 @@ export function createApp(options: AppOptions = {}) {
 		),
 	);
 	app.post("/mcp", async (c) => {
-		const ip = ipOf(c);
-		if (mcpLimit.hit(ip) > 0)
+		const started = Date.now();
+		const client = c.req.header("x-anthropic-client") ?? "(none)";
+		const count = (method: string, status: number, check?: CheckOutcome) =>
+			options.mcpMetrics?.({
+				method,
+				client,
+				status,
+				ms: Date.now() - started,
+				check,
+			});
+		const address = addressOf(c);
+		const connector = proxy === "cloudflare" && isAnthropicOutbound(address);
+		const ip = connector ? "anthropic" : rateKey(address);
+		if ((connector ? connectorMcpLimit : mcpLimit).hit(ip) > 0) {
+			count("(rate limited)", 429);
 			return c.json(
 				{
 					jsonrpc: "2.0",
@@ -364,10 +480,27 @@ export function createApp(options: AppOptions = {}) {
 				},
 				429,
 			);
+		}
+		const tooLarge = () => {
+			count("(too large)", 413);
+			return c.json(
+				{
+					jsonrpc: "2.0",
+					id: null,
+					error: { code: -32600, message: "Request too large" },
+				},
+				413,
+			);
+		};
+		if (Number(c.req.header("content-length")) > MAX_MCP_BODY)
+			return tooLarge();
 		let body: unknown;
 		try {
-			body = await c.req.json();
+			const raw = await c.req.text();
+			if (raw.length > MAX_MCP_BODY) return tooLarge();
+			body = JSON.parse(raw);
 		} catch {
+			count("(parse error)", 400);
 			return c.json(
 				{
 					jsonrpc: "2.0",
@@ -377,12 +510,68 @@ export function createApp(options: AppOptions = {}) {
 				400,
 			);
 		}
-		const answer = await handleMcp(body, async (url) => {
-			const target = normalizeTarget(url);
-			if (!target) return { error: `"${url}" is not a web address.` };
-			const result = await report(target, ip, false);
-			return "checks" in result ? result : { error: result.error };
-		});
+		const headers = {
+			version: c.req.header("mcp-protocol-version"),
+			method: c.req.header("mcp-method"),
+		};
+		const refused = versionError(body, headers);
+		if (refused) {
+			count(methodOf(body), 400);
+			return c.json(refused, 400);
+		}
+		count(methodOf(body), 200);
+		const answer = await handleMcp(
+			body,
+			async (url, fresh) => {
+				const outcome = (
+					result: CheckOutcome["result"],
+					rest: Partial<CheckOutcome> = {},
+				) =>
+					count("(check)", 200, {
+						score: "",
+						open: "",
+						page: "",
+						...rest,
+						result,
+						fresh: Boolean(fresh),
+					});
+				if (LOCAL_ADDRESS.test(url.trim())) {
+					outcome("local");
+					return {
+						error:
+							"Citable reads public sites only, so it cannot see a site running on your computer. Check the deployed address, or a public preview address.",
+					};
+				}
+				const target = normalizeTarget(url);
+				if (!target) {
+					outcome("bad-address");
+					return {
+						error: `"${url}" is not a web address. Pass a domain or page address such as example.com or https://example.com/docs.`,
+					};
+				}
+				const where = target.pathname === "/" ? "home" : "inner";
+				const result = await report(
+					target,
+					ip,
+					fresh,
+					connector ? connectorCheckLimit : checkLimit,
+				);
+				if (!("checks" in result)) {
+					if (result.status === 429) count("(check limited)", 429);
+					outcome(result.status === 429 ? "limit" : "busy", { page: where });
+					return { error: result.error };
+				}
+				// A re-check is the journey's last step: how often it happens says whether people get there.
+				if (fresh) count("(recheck)", 200);
+				outcome(resultOf(result), {
+					page: where,
+					score: result.page ? scoreBand(result.score) : "",
+					open: openSteps(result),
+				});
+				return result;
+			},
+			isModern(body, headers),
+		);
 		if (answer === undefined) return c.body(null, 202);
 		return c.json(answer);
 	});
@@ -397,7 +586,9 @@ export function createApp(options: AppOptions = {}) {
 		const fresh = params.get("fresh") === "1";
 		params.delete("fresh");
 		const lang = langOf(c);
-		const langHeaders = pageHeaders();
+		const langHeaders = pageHeaders(
+			fresh ? { "cache-control": "no-store" } : {},
+		);
 		params.delete("lang");
 		const query = params.toString();
 		let decoded: string;
@@ -424,13 +615,16 @@ export function createApp(options: AppOptions = {}) {
 				301,
 			);
 		const result = await report(target, ipOf(c), fresh);
-		if (fresh)
+		if (!("checks" in result))
+			return c.text(result.error, result.status as 429 | 503, langHeaders);
+		// An uncached result cannot survive the redirect to the ordinary report URL.
+		if (fresh && cacheableReport(result)) {
+			c.header("cache-control", "no-store");
 			return c.redirect(
 				pre(c) + canonicalPath + (query ? `?${query}` : ""),
 				303,
 			);
-		if (!("checks" in result))
-			return c.text(result.error, result.status as 429 | 503);
+		}
 		return c.html(reportPage(result, siteOf(c), lang), 200, langHeaders);
 	});
 

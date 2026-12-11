@@ -7,6 +7,102 @@
     "dead-links": "block",
     "done-without-green": "block",
     "api-contract": "block",
-    "migrations-append-only": "block"
+    "migrations-append-only": "block",
+    "workflow-timeouts": "report",
+    "frozen-install": "report",
+    "tests-with-change": "report",
+    "adr-required": "report",
+    "repo-health": "report",
+    "status-declared": "report",
+    "dependabot-config": "report",
+    "gitattributes-eol": "report",
+    "release-integrity": "report",
+    "five-second-test": "report",
+    "cta-label": "report",
+    "next-cta": "report",
+    "agent-readiness": "report",
+    "north-star": "report",
+    "product-brief": "report",
+    "ice-score": "report",
+    "click-map": "report",
+    "input-in-viewport": "report",
+    "stale-base": "report",
+    "public-env-secrets": "report",
+    "queue-merge-group-parity": "report",
+    "queue-cost-budget": "report",
+    "queue-main-duplicates": "report",
+    "queue-required-satisfiable": "report",
+    "sonar-patterns": "report",
+    "checks-green": "report",
+    "deploy-delivered": "report",
+    "change-verified": "report",
+    "perf-budget": "report",
+    "risk-history": "report",
+    "worker-request-budget": "report",
+    "install-ignore-scripts": "report",
+    "curl-https-only": "report",
+    "log-injection": "report",
+    "workflow-checkout-safety": "report",
+    "model-deprecation": "report",
+    "llm-surface": "report",
+    "grasp": "report",
+    "worker-site-hygiene": "report",
+    "package-metadata": "report",
+    "wrangler-observability": "report",
+    "html-a11y-basics": "report",
+    "debug-statements": "report",
+    "env-example-parity": "report",
+    "seo-meta": "report",
+    "site-files": "report",
+    "legal-pages": "report",
+    "repeat-fix": "report",
+    "crawl-trap": "report",
+    "agent-surface": "report"
+  },
+  "status": "active",
+  "owner": "@odykyi",
+  "north_star": {
+    "metric": "share of AI answer crawler verdicts that match the site's robots.txt",
+    "baseline": "a naive reader that looks only at the User-agent: * group, scored the same way",
+    "target": {
+      "ratio": 1.25,
+      "better": "higher"
+    },
+    "result": "bench/north-star.json",
+    "evidence": "bench/README.md",
+    "measure": "node bench/north-star.mjs",
+    "max_age_days": 30
+  },
+  "brief": {
+    "what": {
+      "answer": "tells you whether AI answer engines can read and cite your page",
+      "metric": "share of crawler verdicts matching robots.txt",
+      "target": 0.98
+    },
+    "who": {
+      "answer": "site owners and developers who want ChatGPT, Claude and Perplexity to cite them",
+      "metric": "npm downloads in 30 days",
+      "target": 500
+    },
+    "why": {
+      "answer": "many popular sites block answer crawlers without knowing which ones",
+      "metric": "popular sites failing a check",
+      "target": 12
+    },
+    "how": {
+      "answer": "fixed rules read robots.txt and the page like a crawler does, with no model",
+      "metric": "checks in each report",
+      "target": 10
+    },
+    "where": {
+      "answer": "live at citable.flisk.si, as an MCP server, a CLI and a GitHub Action",
+      "metric": "GitHub stars",
+      "target": 25
+    },
+    "when": {
+      "answer": "before a launch and after each site change that could hide it from AI search",
+      "metric": "pull requests merged in 30 days",
+      "target": 10
+    }
   }
 }

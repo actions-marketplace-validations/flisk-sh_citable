@@ -1,6 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import { createApp } from "../src/app";
-import { RateLimiter, rateKey, TtlCache } from "../src/guard";
+import {
+	isAnthropicOutbound,
+	RateLimiter,
+	rateKey,
+	TtlCache,
+} from "../src/guard";
+import type { McpPoint } from "../src/metrics";
 import { fakeFetcher, goodSite } from "./fixtures";
 
 const make = (calls: string[] = [], checksPerHour = 30) =>
@@ -61,13 +67,15 @@ describe("pages", () => {
 		expect(res.status).toBe(200);
 		const csp = res.headers.get("content-security-policy") ?? "";
 		expect(csp).toContain("default-src 'none'");
-		expect(csp).toContain("script-src https://flisk.si https://flisk.sh;");
+		expect(csp).toContain(
+			"script-src 'sha256-h9apsYhF49DwGfJhPcSJJtkuK3nHw6A69Vh5wztxQN4=' https://flisk.si https://flisk.sh;",
+		);
 		expect(csp).toContain(
 			"connect-src https://flisk.si https://flisk.sh https://analytics.flisk.si;",
 		);
 		const html = await res.clone().text();
 		expect(html).toContain(
-			'<script defer data-domain="citable.flisk.si" src="https://flisk.sh/a.js"></script><script src="https://flisk.si/assets/bar.js" data-product="Citable" data-icon="citable" data-accent="#2d4cc8" data-text="Check whether AI assistants can read and cite any website." defer></script>',
+			'<script defer data-domain="citable.flisk.si" src="https://flisk.sh/a.js"></script><script src="https://flisk.si/assets/bar.js" data-product="Citable" data-icon="citable" data-accent="#2d4cc8" data-text="Check whether AI assistants can read and cite any website." defer></script><script src="https://flisk.si/assets/footer.js" defer></script>',
 		);
 		expect(res.headers.get("strict-transport-security")).toContain("max-age=");
 		expect(await res.text()).toContain("Can AI answers cite your site?");
@@ -96,6 +104,17 @@ describe("pages", () => {
 		expect(res.headers.get("content-security-policy")).toContain(
 			"img-src 'self' https://devhunt.org https://flisk.si;",
 		);
+	});
+
+	it("does not autoplay the home page demo video", async () => {
+		const res = await make().request("/");
+		const html = await res.text();
+		const videoMatch = html.match(/<video\b[^>]*>/);
+		expect(videoMatch).not.toBeNull();
+		const videoTag = videoMatch?.[0] ?? "";
+		expect(videoTag).not.toMatch(/\bautoplay\b/);
+		expect(videoTag).toContain('preload="none"');
+		expect(videoTag).toContain('poster="/demo.jpg"');
 	});
 
 	it("sends the form to the report address", async () => {
@@ -140,6 +159,9 @@ describe("pages", () => {
 		const html = await res.text();
 		expect(html).toContain("acme.example");
 		expect(html).toContain("100<small>grade A");
+		// A passing report is the best outcome, so it gets its own next step, not none: keep it, re-check it.
+		expect(html).toContain("Nothing to fix");
+		expect(html).toContain("claude.ai/directory/connectors/ai-search-checker");
 		const fetched = calls.length;
 		await app.request("/acme.example");
 		expect(calls.length).toBe(fetched);
@@ -219,7 +241,7 @@ describe("pages", () => {
 	});
 
 	it("keeps what a site sends short, and reports other than the examples out of search", async () => {
-		const long = "B".repeat(100_000);
+		const long = "B".repeat(50_000);
 		const site = goodSite();
 		site["https://acme.example/"] = {
 			status: 200,
@@ -252,6 +274,70 @@ describe("pages", () => {
 		expect((await app.request("/acme.example")).status).toBe(200);
 		expect((await app.request("/acme.example")).status).toBe(200);
 		expect((await app.request("/acme.example/other")).status).toBe(429);
+	});
+
+	it("reports a rate-limited recheck instead of redirecting to the earlier score", async () => {
+		const calls: string[] = [];
+		const app = make(calls, 1);
+		expect((await app.request("/acme.example")).status).toBe(200);
+		const initialCalls = calls.length;
+		const retry = await app.request("/acme.example?fresh=1");
+		expect(retry.status).toBe(429);
+		expect(retry.headers.get("cache-control")).toBe("no-store");
+		expect(await retry.text()).toContain("Too many checks");
+		expect((await app.request("/acme.example")).status).toBe(200);
+		expect(calls).toHaveLength(initialCalls);
+	});
+
+	it("shows an unsuccessful recheck even when a previous check is cached", async () => {
+		const responses = goodSite();
+		const target = "https://acme.example/";
+		const calls: string[] = [];
+		const app = createApp({ fetcher: fakeFetcher(responses, calls) });
+		expect((await app.request("/acme.example")).status).toBe(200);
+
+		responses[target] = { status: 0, error: "fixture could not connect" };
+		const retry = await app.request("/acme.example?fresh=1");
+		expect(retry.status).toBe(200);
+		expect(retry.headers.get("cache-control")).toBe("no-store");
+		expect(await retry.text()).toContain("fixture could not connect");
+		expect(calls.filter((url) => url === target)).toHaveLength(2);
+
+		const cached = await app.request("/acme.example");
+		expect(await cached.text()).toContain('class="ring');
+		expect(calls.filter((url) => url === target)).toHaveLength(2);
+	});
+
+	it("renders a recheck with an unread file without starting a second check", async () => {
+		const responses = goodSite();
+		const target = "https://acme.example/";
+		responses[`${target}robots.txt`] = { status: 0, error: "fixture timeout" };
+		const calls: string[] = [];
+		const app = createApp({ fetcher: fakeFetcher(responses, calls) });
+
+		const retry = await app.request("/acme.example?fresh=1");
+		expect(retry.status).toBe(200);
+		expect(retry.headers.get("cache-control")).toBe("no-store");
+		expect(await retry.text()).toContain("robots.txt answered nothing");
+		expect(calls.filter((url) => url === target)).toHaveLength(1);
+	});
+
+	it("keeps the target query on recheck and returns to the canonical report on success", async () => {
+		const responses = goodSite();
+		const target = "https://acme.example/?view=compact&tag=one&tag=two";
+		responses[target] = responses["https://acme.example/"];
+		const calls: string[] = [];
+		const app = createApp({ fetcher: fakeFetcher(responses, calls) });
+		const page = "/acme.example?view=compact&tag=one&tag=two";
+		const original = await app.request(page);
+		expect(await original.text()).toContain(
+			'href="?view=compact&amp;tag=one&amp;tag=two&amp;fresh=1"',
+		);
+		const retry = await app.request(`${page}&fresh=1`);
+		expect(retry.status).toBe(303);
+		expect(retry.headers.get("location")).toBe(page);
+		expect((await app.request(page)).status).toBe(200);
+		expect(calls.filter((url) => url === target)).toHaveLength(2);
 	});
 
 	it("serves the JSON report and the badge", async () => {
@@ -331,6 +417,205 @@ describe("MCP", () => {
 		expect(call.result.content[0].text).toContain("100/100");
 	});
 
+	it("answers the list methods it does not advertise with empty lists", async () => {
+		const app = make();
+		// Clients and catalogue health checks ask anyway; -32601 reads as a broken server.
+		for (const [method, key] of [
+			["prompts/list", "prompts"],
+			["resources/list", "resources"],
+			["logging/setLevel", undefined],
+		] as const) {
+			const res = await rpc(app, { jsonrpc: "2.0", id: 7, method });
+			expect(res.status).toBe(200);
+			const body = (await res.json()) as {
+				result?: Record<string, unknown>;
+				error?: unknown;
+			};
+			expect(body.error).toBeUndefined();
+			if (key) expect(body.result?.[key]).toEqual([]);
+		}
+	});
+
+	it("answers server/discover before initialize, as a catalogue calls it", async () => {
+		const res = await rpc(make(), {
+			jsonrpc: "2.0",
+			id: "discover-1",
+			method: "server/discover",
+			params: {},
+		});
+		expect(res.status).toBe(200);
+		const { result } = (await res.json()) as {
+			result: {
+				resultType: string;
+				supportedVersions: string[];
+				capabilities: { tools?: object; prompts?: object };
+				instructions: string;
+				_meta: Record<string, { name: string; version: string }>;
+			};
+		};
+		expect(result.resultType).toBe("complete");
+		expect(result.supportedVersions[0]).toBe("2026-07-28");
+		expect(result.supportedVersions).toContain("2025-06-18");
+		expect(result.capabilities.tools).toEqual({});
+		// No prompts: advertising them made every client send prompts/list as well.
+		expect(result.capabilities.prompts).toBeUndefined();
+		expect(result._meta["io.modelcontextprotocol/serverInfo"].name).toBe(
+			"citable",
+		);
+		expect(result.instructions).toContain("check_site");
+	});
+
+	const modern = (
+		method: string,
+		params: Record<string, unknown> = {},
+		headers: Record<string, string> = {},
+		version = "2026-07-28",
+	) =>
+		make().request("/mcp", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"mcp-protocol-version": version,
+				"mcp-method": method,
+				...headers,
+			},
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 7,
+				method,
+				params: {
+					...params,
+					_meta: {
+						"io.modelcontextprotocol/protocolVersion": version,
+						"io.modelcontextprotocol/clientCapabilities": {},
+					},
+				},
+			}),
+		});
+
+	it("answers a 2026-07-28 client without a handshake and lets it keep the lists", async () => {
+		for (const [method, key] of [["tools/list", "tools"]]) {
+			const res = await modern(method);
+			expect(res.status).toBe(200);
+			const { result } = (await res.json()) as {
+				result: Record<string, unknown>;
+			};
+			expect(result.resultType).toBe("complete");
+			expect(result.ttlMs).toBe(3600000);
+			expect(result.cacheScope).toBe("public");
+			expect(Array.isArray(result[key])).toBe(true);
+			expect(
+				(result._meta as Record<string, { name: string }>)[
+					"io.modelcontextprotocol/serverInfo"
+				].name,
+			).toBe("citable");
+		}
+		const call = await modern("tools/call", {
+			name: "check_site",
+			arguments: { url: "acme.example" },
+		});
+		const { result } = (await call.json()) as {
+			result: { resultType: string; ttlMs?: number; isError: boolean };
+		};
+		expect(result.resultType).toBe("complete");
+		expect(result.ttlMs).toBeUndefined();
+		expect(result.isError).toBe(false);
+	});
+
+	it("takes the version from the header when a 2026-07-28 client leaves it out of the body", async () => {
+		const res = await make().request("/mcp", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"mcp-protocol-version": "2026-07-28",
+			},
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+		});
+		const { result } = (await res.json()) as {
+			result: { resultType: string; ttlMs: number };
+		};
+		expect(result.resultType).toBe("complete");
+		expect(result.ttlMs).toBe(3600000);
+	});
+
+	it("leaves the answers to older clients as they were", async () => {
+		const list = (await (
+			await rpc(make(), { jsonrpc: "2.0", id: 2, method: "tools/list" })
+		).json()) as { result: Record<string, unknown> };
+		expect(Object.keys(list.result)).toEqual(["tools"]);
+		const init = (await (
+			await rpc(make(), {
+				jsonrpc: "2.0",
+				id: 1,
+				method: "initialize",
+				params: { protocolVersion: "2026-07-28" },
+			})
+		).json()) as { result: { protocolVersion: string } };
+		expect(init.result.protocolVersion).toBe("2025-06-18");
+	});
+
+	it("refuses a version it does not speak and headers that disagree with the body", async () => {
+		const unknown = await modern("tools/list", {}, {}, "2099-01-01");
+		expect(unknown.status).toBe(400);
+		const refused = (await unknown.json()) as {
+			error: { code: number; data: { supported: string[]; requested: string } };
+		};
+		expect(refused.error.code).toBe(-32022);
+		expect(refused.error.data.requested).toBe("2099-01-01");
+		expect(refused.error.data.supported).toContain("2026-07-28");
+
+		const version = await modern(
+			"tools/list",
+			{},
+			{ "mcp-protocol-version": "2025-06-18" },
+		);
+		expect(version.status).toBe(400);
+		expect(
+			((await version.json()) as { error: { code: number } }).error.code,
+		).toBe(-32020);
+
+		const method = await modern(
+			"tools/list",
+			{},
+			{ "mcp-method": "tools/call" },
+		);
+		expect(method.status).toBe(400);
+		expect(
+			((await method.json()) as { error: { code: number } }).error.code,
+		).toBe(-32020);
+	});
+
+	it("counts each request by method, client and status", async () => {
+		const points: McpPoint[] = [];
+		const app = createApp({
+			fetcher: fakeFetcher(goodSite(), []),
+			publicUrl: "https://citable.test/",
+			mcpMetrics: (p) => points.push(p),
+		});
+		await app.request("/mcp", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"x-anthropic-client": "ClaudeCode",
+			},
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/list",
+			}),
+		});
+		await app.request("/mcp", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: "not json",
+		});
+		expect(points.map((p) => [p.method, p.client, p.status])).toEqual([
+			["tools/list", "ClaudeCode", 200],
+			["(parse error)", "(none)", 400],
+		]);
+		expect(points[0].ms).toBeGreaterThanOrEqual(0);
+	});
+
 	it("answers a site it could not read as a result, not a tool error", async () => {
 		const app = createApp({
 			fetcher: fakeFetcher({
@@ -346,9 +631,10 @@ describe("MCP", () => {
 				params: { name: "check_site", arguments: { url: "down.example" } },
 			})
 		).json()) as {
-			result: { isError: boolean; structuredContent: { error?: string } };
+			result: { isError: boolean; content: { text: string }[] };
 		};
-		expect(call.result.structuredContent.error).toBeTruthy();
+		expect(call.result.content[0].text).toContain("down.example");
+		expect(call.result).not.toHaveProperty("structuredContent");
 		expect(call.result.isError).toBe(false);
 	});
 
@@ -405,39 +691,6 @@ describe("guards", () => {
 	});
 });
 
-describe("prompts", () => {
-	it("lists check_my_site and fills it with the URL", async () => {
-		const list = await (
-			await rpc(make(), { jsonrpc: "2.0", id: 1, method: "prompts/list" })
-		).json();
-		expect(list.result.prompts.map((p: { name: string }) => p.name)).toEqual([
-			"check_my_site",
-		]);
-		const got = await (
-			await rpc(make(), {
-				jsonrpc: "2.0",
-				id: 2,
-				method: "prompts/get",
-				params: { name: "check_my_site", arguments: { url: "example.com" } },
-			})
-		).json();
-		expect(got.result.messages[0].content.text).toContain("example.com");
-		expect(got.result.messages[0].content.text).toContain("check_site");
-	});
-
-	it("refuses a prompt without its URL", async () => {
-		const got = await (
-			await rpc(make(), {
-				jsonrpc: "2.0",
-				id: 3,
-				method: "prompts/get",
-				params: { name: "check_my_site", arguments: {} },
-			})
-		).json();
-		expect(got.error.code).toBe(-32602);
-	});
-});
-
 describe("public page caching", () => {
 	it("caches only the two visitor-independent HTML pages", async () => {
 		for (const path of ["/", "/about"]) {
@@ -445,11 +698,7 @@ describe("public page caching", () => {
 			expect(response.status).toBe(200);
 			expect(response.headers.get("cache-control")).toBe("public, max-age=300");
 		}
-		for (const path of [
-			"/missing/path",
-			"/example.com",
-			"/api/check?url=example.com",
-		]) {
+		for (const path of ["/missing/path", "/example.com"]) {
 			const response = await make().request(path);
 			expect(response.headers.get("cache-control") ?? "").not.toContain(
 				"public",
@@ -477,6 +726,126 @@ describe("refused API targets", () => {
 	});
 });
 
+it("checks a site again after a failed read instead of serving the failure from cache", async () => {
+	const calls: string[] = [];
+	const app = createApp({
+		fetcher: fakeFetcher(
+			{ "https://down.example/": { status: 0, error: "refused: no answer" } },
+			calls,
+		),
+	});
+	await app.request("/api/check?url=down.example");
+	const first = calls.filter((u) => u === "https://down.example/").length;
+	await app.request("/api/check?url=down.example");
+	const second = calls.filter((u) => u === "https://down.example/").length;
+	expect(first).toBe(1);
+	expect(second).toBe(2);
+});
+
+it("checks a site again when a file it reads gave no answer", async () => {
+	const calls: string[] = [];
+	const site = goodSite();
+	site["https://acme.example/llms.txt"] = {
+		status: 0,
+		error: "could not connect",
+	};
+	const app = createApp({ fetcher: fakeFetcher(site, calls) });
+	await app.request("/api/check?url=acme.example");
+	await app.request("/api/check?url=acme.example");
+	expect(calls.filter((u) => u === "https://acme.example/").length).toBe(2);
+});
+
+it("tells a caller what a valid address looks like", async () => {
+	const response = await rpc(make(), {
+		jsonrpc: "2.0",
+		id: 7,
+		method: "tools/call",
+		params: { name: "check_site", arguments: { url: "acme" } },
+	});
+	const call = (await response.json()) as {
+		result: { content: { text: string }[] };
+	};
+	expect(call.result.content[0].text).toBe(
+		'"acme" is not a web address. Pass a domain or page address such as example.com or https://example.com/docs.',
+	);
+});
+
+it("says a site on the caller's own machine cannot be read, without fetching", async () => {
+	const calls: string[] = [];
+	for (const url of ["localhost:3000", "http://127.0.0.1:5173/", "app.test"]) {
+		const response = await rpc(make(calls), {
+			jsonrpc: "2.0",
+			id: 8,
+			method: "tools/call",
+			params: { name: "check_site", arguments: { url } },
+		});
+		const call = (await response.json()) as {
+			result: { isError: boolean; content: { text: string }[] };
+		};
+		expect(call.result.isError).toBe(true);
+		expect(call.result.content[0].text).toContain("public sites only");
+	}
+	expect(calls).toEqual([]);
+});
+
+it("runs one check per request, however many calls a batch holds", async () => {
+	const calls: string[] = [];
+	const call = (id: number, url: string) => ({
+		jsonrpc: "2.0",
+		id,
+		method: "tools/call",
+		params: { name: "check_site", arguments: { url } },
+	});
+	const answers = (await (
+		await rpc(make(calls), [call(1, "acme.example"), call(2, "other.example")])
+	).json()) as { id: number; error?: { message: string } }[];
+	expect(answers[1].error?.message).toBe("Send one tools/call per request");
+	expect(calls.some((u) => u.includes("other.example"))).toBe(false);
+	const long = (await (
+		await rpc(
+			make(),
+			Array.from({ length: 21 }, (_, i) => call(i, "a.example")),
+		)
+	).json()) as { error: { message: string } };
+	expect(long.error.message).toBe("Batch too large");
+});
+
+it("counts re-checks and refused checks apart from requests", async () => {
+	const points: McpPoint[] = [];
+	const app = createApp({
+		fetcher: fakeFetcher(goodSite()),
+		checksPerHour: 1,
+		mcpMetrics: (p) => points.push(p),
+	});
+	const call = (fresh: boolean) =>
+		rpc(app, {
+			jsonrpc: "2.0",
+			id: 1,
+			method: "tools/call",
+			params: { name: "check_site", arguments: { url: "acme.example", fresh } },
+		});
+	await call(true);
+	await call(true);
+	expect(points.map((p) => p.method)).toEqual([
+		"tools/call",
+		"(recheck)",
+		"(check)",
+		"tools/call",
+		"(check limited)",
+		"(check)",
+	]);
+});
+
+it("refuses a request body far larger than any check", async () => {
+	const res = await rpc(make(), {
+		jsonrpc: "2.0",
+		id: 1,
+		method: "ping",
+		params: { pad: "x".repeat(40_000) },
+	});
+	expect(res.status).toBe(413);
+});
+
 it("rejects an invalid IPv6 target before fetching", async () => {
 	const calls: string[] = [];
 	const app = createApp({ fetcher: fakeFetcher({}, calls) });
@@ -488,4 +857,205 @@ it("rejects an invalid IPv6 target before fetching", async () => {
 		error: "Give ?url=, for example ?url=example.com",
 	});
 	expect(calls).toEqual([]);
+});
+
+it("a report offers Citable Pro by email", async () => {
+	const response = await createApp({
+		fetcher: fakeFetcher(goodSite("https://flisk.sh")),
+	}).request("/flisk.sh");
+	expect(await response.text()).toContain(
+		'href="mailto:hello@flisk.sh?subject=Citable%20Pro">Get Citable Pro →</a>',
+	);
+});
+
+describe("MCP re-check", () => {
+	it("reads the site again only when fresh is true", async () => {
+		const calls: string[] = [];
+		const app = createApp({ fetcher: fakeFetcher(goodSite(), calls) });
+		const check = (fresh?: boolean) =>
+			rpc(app, {
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: {
+					name: "check_site",
+					arguments: { url: "acme.example", fresh },
+				},
+			});
+		await check();
+		const first = calls.length;
+		await check();
+		expect(calls.length).toBe(first);
+		await check(true);
+		expect(calls.length).toBeGreaterThan(first);
+	});
+});
+
+describe("claude.ai connector traffic", () => {
+	const ANTHROPIC = "160.79.106.7";
+	const OTHER = "203.0.113.9";
+	const behindCloudflare = () =>
+		createApp({
+			fetcher: fakeFetcher({
+				...goodSite(),
+				...goodSite("https://other.example"),
+			}),
+			proxy: "cloudflare",
+			checksPerHour: 1,
+		});
+	const send = (
+		app: ReturnType<typeof make>,
+		ip: string,
+		method: string,
+		params: object = {},
+	) =>
+		app.request("/mcp", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"cf-connecting-ip": ip,
+			},
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+		});
+	const check = async (
+		app: ReturnType<typeof make>,
+		ip: string,
+		url: string,
+		fresh = false,
+	) => {
+		const res = await send(app, ip, "tools/call", {
+			name: "check_site",
+			arguments: { url, fresh },
+		});
+		const { result } = (await res.json()) as {
+			result: { isError: boolean; content: { text: string }[] };
+		};
+		return { isError: result.isError, text: result.content[0].text };
+	};
+
+	it("matches Anthropic's outbound ranges and nothing beside them", () => {
+		for (const ip of [
+			"160.79.104.0",
+			"160.79.111.255",
+			"153.61.208.0",
+			"153.61.223.255",
+		])
+			expect([ip, isAnthropicOutbound(ip)]).toEqual([ip, true]);
+		for (const ip of [
+			"160.79.103.255",
+			"160.79.112.0",
+			"153.61.207.255",
+			"153.61.224.0",
+			"2607:6bc0::1",
+			"unknown",
+		])
+			expect([ip, isAnthropicOutbound(ip)]).toEqual([ip, false]);
+	});
+
+	it("gets its own check allowance, while other addresses keep theirs", async () => {
+		const app = behindCloudflare();
+		expect((await check(app, ANTHROPIC, "acme.example")).isError).toBe(false);
+		expect((await check(app, ANTHROPIC, "other.example")).isError).toBe(false);
+		expect((await check(app, OTHER, "acme.example/a")).isError).toBe(false);
+		const refused = await check(app, OTHER, "acme.example/b");
+		expect(refused.text).toContain("Too many checks from your address.");
+	});
+
+	it("does not blame the caller's address when the shared allowance is used up", async () => {
+		const app = behindCloudflare();
+		for (let i = 0; i < 20; i++)
+			await check(app, ANTHROPIC, `acme.example/${i}`);
+		const plain = await check(app, "153.61.210.1", "acme.example/new");
+		expect(plain.text).toBe(
+			"Citable has reached its limit for new checks. Try again in 60 minutes.",
+		);
+		const fresh = await check(app, ANTHROPIC, "acme.example/0", true);
+		expect(fresh.text).toEndWith(
+			"Without fresh: true, a report up to an hour old is returned if there is one.",
+		);
+	});
+
+	it("answers more messages a minute than one address may send", async () => {
+		const app = behindCloudflare();
+		for (const ip of [ANTHROPIC, OTHER]) {
+			for (let i = 0; i < 120; i++) await send(app, ip, "ping");
+		}
+		expect((await send(app, ANTHROPIC, "ping")).status).toBe(200);
+		expect((await send(app, OTHER, "ping")).status).toBe(429);
+	});
+
+	it("leaves the website and the API on the per-address limit", async () => {
+		const app = behindCloudflare();
+		const get = (path: string) =>
+			app.request(path, { headers: { "cf-connecting-ip": ANTHROPIC } });
+		expect((await get("/acme.example")).status).toBe(200);
+		expect((await get("/api/check?url=other.example")).status).toBe(429);
+	});
+});
+
+describe("check again from Claude", () => {
+	const line = "After your changes are live, you can check again from Claude";
+
+	it("is offered on a report with something to fix, without a button class", async () => {
+		const site = goodSite();
+		delete site["https://acme.example/llms.txt"];
+		const app = createApp({ fetcher: fakeFetcher(site) });
+		const html = await (await app.request("/acme.example")).text();
+		expect(html).toContain(line);
+		expect(html).toContain(
+			`add <a href="https://claude.ai/directory/connectors/ai-search-checker" rel="noopener" target="_blank">Citable (AI Search Checker)</a>, then ask "Check acme.example again".`,
+		);
+	});
+
+	it("keeps the query string of the page that was checked", async () => {
+		const site = goodSite();
+		delete site["https://acme.example/llms.txt"];
+		site["https://acme.example/p?a=1&b=2"] = site["https://acme.example/"];
+		const app = createApp({ fetcher: fakeFetcher(site) });
+		const html = await (await app.request("/acme.example/p?a=1&b=2")).text();
+		expect(html).toContain(
+			'then ask "Check acme.example/p?a=1&amp;b=2 again".',
+		);
+	});
+
+	it("is left out when there is nothing to fix", async () => {
+		const html = await (await make().request("/acme.example")).text();
+		expect(html).not.toContain(line);
+	});
+});
+
+describe("anonymous check counts", () => {
+	const run = async (url: string, fresh = false) => {
+		const points: McpPoint[] = [];
+		const app = createApp({
+			fetcher: fakeFetcher(goodSite()),
+			publicUrl: "https://citable.test/",
+			mcpMetrics: (p) => points.push(p),
+		});
+		await rpc(app, {
+			jsonrpc: "2.0",
+			id: 1,
+			method: "tools/call",
+			params: { name: "check_site", arguments: { url, fresh } },
+		});
+		return points.filter((p) => p.method === "(check)");
+	};
+
+	it("records how a check ended without the address", async () => {
+		const [point, ...more] = await run("acme.example", true);
+		expect(more).toEqual([]);
+		expect(point.check).toMatchObject({
+			result: "ok",
+			page: "home",
+			fresh: true,
+		});
+		expect(point.check?.score).toMatch(/^(0-49|50-79|80-100)$/);
+		expect(point.check?.open).toMatch(/^(none|[1-4](,[1-4])*)$/);
+		expect(JSON.stringify(point)).not.toContain("acme");
+	});
+
+	it("says why there is no report", async () => {
+		expect((await run("localhost:3000"))[0].check?.result).toBe("local");
+		expect((await run("not a url"))[0].check?.result).toBe("bad-address");
+	});
 });
